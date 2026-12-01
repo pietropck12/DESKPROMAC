@@ -1,6 +1,7 @@
 "use strict";
 const { createLicenseCoordinator } = require("./deskpro-license-state.cjs");
 const { DEFAULT_COUNTRY_SETTING, normalizeCountrySetting, sameCountrySetting } = require("./deskpro-localization.cjs");
+const { resolveWhatsAppWebVersion, invalidateWhatsAppWebVersion } = require("./whatsapp-web-version.cjs");
 let deskproLicenseCoordinator;
 function getDeskproLicenseCoordinator() {
   if (!deskproLicenseCoordinator) {
@@ -6367,12 +6368,8 @@ var WhatsAppInstance = class {
   }
   async init() {
     try {
-      const {
-        fetchLatestBaileysVersion,
-        Browsers,
-        makeCacheableSignalKeyStore,
-        makeWASocket
-      } = await this.ensureBaileys();
+      const baileys = await this.ensureBaileys();
+      const { Browsers, makeCacheableSignalKeyStore, makeWASocket } = baileys;
       await this.cleanStore();
       await this.ensureAuthStateReady();
       const instanceData = await dbUtil.getInstance({ _id: this.key });
@@ -6381,11 +6378,8 @@ var WhatsAppInstance = class {
         logger.debug({ key: this.key }, "paringCode found");
         usePairingCode = true;
       }
-      const { version, isLatest } = await fetchLatestBaileysVersion();
-      logger.debug(
-        { key: this.key, version, isLatest },
-        "Fetched Baileys version"
-      );
+      const version = await resolveWhatsAppWebVersion(baileys);
+      logger.debug({ key: this.key, version }, "Resolved WhatsApp Web version");
       if (this.authState.state) {
         logger.debug({ key: this.key }, "AuthState state found");
       } else {
@@ -6428,7 +6422,7 @@ var WhatsAppInstance = class {
       if (usePairingCode && !isRegistered) {
         return this;
       }
-      this.setHandler();
+      await this.setHandler();
       return this;
     } catch (error2) {
       logger.error({ key: this.key, error: error2 }, "Failed to initialize instance");
@@ -6978,7 +6972,7 @@ var WhatsAppInstance = class {
   }
   async setHandler() {
     logger.debug({ key: this.key }, "setHandler:");
-    const { delay, DisconnectReason, fetchLatestBaileysVersion } = await this.ensureBaileys();
+    const { delay, DisconnectReason } = await this.ensureBaileys();
     this.eventLoaded = true;
     this.qrRetry = 0;
     const sock = this.instance.sock;
@@ -7048,8 +7042,7 @@ var WhatsAppInstance = class {
       try {
         await this.handleConnectionUpdate(update, {
           delay,
-          DisconnectReason,
-          fetchLatestBaileysVersion
+          DisconnectReason
         });
       } catch (error2) {
         logger.debug({ key: this.key }, "connection.update Error: " + error2);
@@ -7135,7 +7128,6 @@ var WhatsAppInstance = class {
     if (connection === "open") {
       await this.processConnectionOpen({
         receivedPendingNotifications,
-        fetchLatestBaileysVersion: helpers.fetchLatestBaileysVersion,
         delay: helpers.delay
       });
       return;
@@ -7223,6 +7215,11 @@ var WhatsAppInstance = class {
     this.instance.online = false;
     this.isConnected = false;
     switch (statusCode) {
+      case 405:
+        invalidateWhatsAppWebVersion(this.socketConfig.version);
+        setState("error", "O WhatsApp recusou a conexão (405). Tente gerar um novo QR Code.");
+        shouldReconnect = false;
+        break;
       case DisconnectReason?.badSession:
         setState("badSession", "Bad session file, delete and run again");
         shouldReconnect = true;
@@ -7314,7 +7311,6 @@ var WhatsAppInstance = class {
   }
   async processConnectionOpen({
     receivedPendingNotifications,
-    fetchLatestBaileysVersion,
     delay
   }) {
     const sock = this.instance.sock;
@@ -7333,10 +7329,10 @@ var WhatsAppInstance = class {
       base64: null,
       pairingCode: null
     };
-    const { version, isLatest } = await fetchLatestBaileysVersion();
+    const version = this.socketConfig.version;
     logger.info(
       { key: this.key },
-      `Started using WA v${version.join(".")}, isLatest: ${isLatest}`
+      `Started using WA v${version?.join(".") ?? "default"}`
     );
     const user = typeof sock?.user === "object" ? sock.user : null;
     if (user?.id) {
@@ -15894,27 +15890,7 @@ async function createWindow() {
         syncInstance();
       });
     } else if (type == "instance.qr") {
-      const instance = await dbUtil2.getInstance({ _id: id });
-      if (instance) {
-        try {
-          await deleteSession(instance);
-          createSession({
-            key: instance._id,
-            name: instance.name,
-            useMobile: (instance.loginType ?? "qr") == "phone",
-            isNew: false,
-            isMultiFileAuth: instance.isMultiFileAuth ?? false,
-            autoRejectCalls: instance.autoRejectCalls ?? false
-          });
-        } catch (error2) {
-          mainLogger.error(
-            { err: error2, instanceId: instance._id },
-            "Failed to generate QR"
-          );
-        }
-        event.returnValue = { status: true, message: "Qr Generated" };
-        syncInstance();
-      }
+      event.returnValue = await requestInstanceQr(id);
     } else if (type == "instance.phone") {
       const instance = await dbUtil2.getInstance({ _id: id });
       if (instance) {
@@ -17991,14 +17967,78 @@ global.syncStatistics = async function() {
   const statistics = await getStatistics();
   sendMessage("statistics", statistics);
 };
-var createSession = async function(data) {
+const sessionStarts = new Map();
+const instanceQrRequests = new Map();
+
+async function requestInstanceQr(id) {
+  if (typeof id !== "string" || !id) {
+    return { status: false, message: "Dispositivo não encontrado." };
+  }
+  if (instanceQrRequests.has(id)) return instanceQrRequests.get(id);
+
+  const request = startInstanceQr(id);
+  instanceQrRequests.set(id, request);
+  try {
+    return await request;
+  } finally {
+    instanceQrRequests.delete(id);
+  }
+}
+
+async function startInstanceQr(id) {
+  try {
+    const instance = await dbUtil2.getInstance({ _id: id });
+    if (!instance || (instance.loginType ?? "qr") !== "qr") {
+      return { status: false, message: "Dispositivo com login por QR Code não encontrado." };
+    }
+    if (instance.status === "Ready" || WhatsAppInstances[id]?.isConnected) {
+      return { status: true, connected: true };
+    }
+    await dbUtil2.updateInstance({ _id: id }, {
+      status: "Connecting...",
+      message: "Conectando ao WhatsApp…",
+      qr: "",
+      connectionState: { state: "connecting", updatedAt: Date.now(), reason: null, reasonCode: null }
+    });
+    await syncInstance();
+    const wa = await createSession({
+      key: id,
+      name: instance.name,
+      useMobile: false,
+      isMultiFileAuth: instance.isMultiFileAuth ?? false,
+      autoRejectCalls: instance.autoRejectCalls ?? false
+    });
+    if (!wa) throw new Error("WhatsApp session initialization failed");
+    return { status: true };
+  } catch (error2) {
+    mainLogger.error({ err: error2, instanceId: id }, "Failed to start WhatsApp QR login");
+    return { status: false, message: "Não foi possível iniciar a conexão com o WhatsApp. Tente novamente." };
+  }
+}
+
+async function createSession(data) {
+  const pending = sessionStarts.get(data.key);
+  if (pending) {
+    const instance = await pending.promise;
+    return pending.isNew && !data.isNew ? createSession(data) : instance;
+  }
+
+  const promise = initializeSession(data);
+  sessionStarts.set(data.key, { promise, isNew: data.isNew });
+  try {
+    return await promise;
+  } finally {
+    sessionStarts.delete(data.key);
+  }
+}
+
+async function initializeSession(data) {
   sessionLogger.info({ key: data.key, name: data.name }, "createSession");
   const wa = WhatsAppInstances[data.key];
   if (wa) {
     sessionLogger.info({ key: data.key }, "createSession re-init");
     await wa.stopAll();
-    await wa.init();
-    return wa;
+    return wa.init();
   } else {
     sessionLogger.info({ key: data.key }, "createSession init");
     const instance = new instance_default(
@@ -18009,13 +18049,10 @@ var createSession = async function(data) {
     );
     instance.autoRejectCalls = data.autoRejectCalls ?? false;
     await instance.createNewClient();
-    if (!(data.isNew ?? false)) {
-      await instance.init();
-    }
     WhatsAppInstances[data.key] = instance;
-    return instance;
+    return data.isNew ? instance : instance.init();
   }
-};
+}
 var sessionBootstrapState = {
   queue: [],
   processing: false,
